@@ -87,12 +87,14 @@ extension QUICConnectionState {
         let windowFull = !recovery.canSend
         let ackOnly = windowFull && recovery.probeAllowance == 0
 
-        var planned: [PlannedPacket] = []
+        plannedPackets.removeAll(keepingCapacity: true)
+        defer { plannedPackets.removeAll(keepingCapacity: true) }
         var offset = 0
         var carriesInitial = false
 
-        for level in [QUICLevel.initial, .handshake, .application] {
-            if !keys[level.rawValue].send.isValid { continue }
+        for rawLevel in 0..<3 {
+            let level = QUICLevel(rawValue: rawLevel)!
+            if !keys[rawLevel].send.isValid { continue }
             // 1-RTT packets wait for the handshake: sending application data
             // before the client's Finished would be sending it to somebody
             // unauthenticated.
@@ -102,17 +104,17 @@ extension QUICConnectionState {
                                            nowMs: nowMs) else { continue }
             if level == .initial { carriesInitial = true }
             offset = packet.end
-            planned.append(packet)
+            plannedPackets.append(packet)
             // Only one packet per level per datagram: a second would need its
             // own header for no gain.
         }
-        if planned.isEmpty { return 0 }
+        if plannedPackets.isEmpty { return 0 }
 
         // Pad. An Initial-bearing datagram must reach 1200 bytes; every packet
         // needs enough ciphertext for a header protection sample. `end` counts
         // the tag that sealing will add, so these are sizes on the wire.
         let target = carriesInitial ? min(QUICPacket.minimumInitialSize, budget) : 0
-        var last = planned[planned.count - 1]
+        var last = plannedPackets[plannedPackets.count - 1]
         let minimumPayload = max(4 - last.pnLength, 0)
         var padding = 0
         if last.payloadLength < minimumPayload { padding = minimumPayload - last.payloadLength }
@@ -123,14 +125,14 @@ extension QUICConnectionState {
             last.end += padding
             last.padded = true
             offset = last.end
-            planned[planned.count - 1] = last
+            plannedPackets[plannedPackets.count - 1] = last
         }
 
         // Seal each packet where it lies. The length field of a long header is
         // only written now, because until the padding was placed it was not
         // known.
         var total = 0
-        for packet in planned {
+        for packet in plannedPackets {
             if packet.level != .application {
                 let length = packet.pnLength + packet.payloadLength + quicAEADTagLength
                 quicWriteVarint(UInt64(length), width: 2, out + packet.lengthOffset)
@@ -163,7 +165,7 @@ extension QUICConnectionState {
             sent.frames = QUICSentFrames()
         }
         if windowFull && !ackOnly {
-            for packet in planned where packet.ackEliciting {
+            for packet in plannedPackets where packet.ackEliciting {
                 recovery.probeAllowance -= 1
                 break
             }
@@ -173,7 +175,7 @@ extension QUICConnectionState {
         // it first sends a Handshake packet -- the server has proved it got
         // the ClientHello, and nothing more will be said at that level.
         if !isServer && keys[QUICLevel.initial.rawValue].send.isValid
-            && planned.contains(where: { $0.level == .handshake }) {
+            && plannedPackets.contains(where: { $0.level == .handshake }) {
             discardSpace(.initial)
         }
         return total
@@ -378,7 +380,7 @@ extension QUICConnectionState {
         while let response = pathResponsePending.first, writer.room >= 9 {
             writer.varint(QUICFrameType.pathResponse)
             response.withUnsafeBufferPointer { writer.bytes($0.baseAddress!, 8) }
-            frames.pathResponse = response
+            frames.setPathResponse(response)
             ackEliciting = true
             pathResponsePending.removeFirst()
         }
@@ -444,7 +446,7 @@ extension QUICConnectionState {
                     writer.varint(id)
                     writer.varint(code)
                     stream.stopSendingSent = true
-                    frames.stopSending.append(id)
+                    frames.addStopSending(id)
                     ackEliciting = true
                 }
             }
@@ -459,7 +461,7 @@ extension QUICConnectionState {
                     writer.varint(code)
                     writer.varint(final)
                     stream.send.resetSent = true
-                    frames.resetStream.append(id)
+                    frames.addResetStream(id)
                     ackEliciting = true
                 }
                 // A reset stream sends no more data.
@@ -477,7 +479,7 @@ extension QUICConnectionState {
                     writer.varint(id)
                     writer.varint(stream.receive.limit)
                     stream.receive.announced = stream.receive.limit
-                    frames.maxStreamData.append(id)
+                    frames.addMaxStreamData(id)
                     ackEliciting = true
                 }
             }
@@ -560,7 +562,7 @@ extension QUICConnectionState {
             writer.bytes(data, length)
         }
 
-        frames.streams.append((stream.id, offset, offset + UInt64(length), fin))
+        frames.addStream((stream.id, offset, offset + UInt64(length), fin))
         ackEliciting = true
         if isRetransmit {
             stream.send.lost.subtract(offset, offset + UInt64(length))
@@ -836,8 +838,8 @@ extension QUICConnectionState {
         if let range = packet.frames.crypto {
             cryptoSend[level.rawValue].declareLost(range.low, range.high)
         }
-        for frame in packet.frames.streams {
-            guard let stream = streams[frame.id] else { continue }
+        packet.frames.forEachStream { frame in
+            guard let stream = streams[frame.id] else { return }
             stream.send.declareLost(frame.low, frame.high)
             if frame.fin { stream.send.finSent = false }
             markWritable(frame.id)
@@ -846,21 +848,23 @@ extension QUICConnectionState {
         if packet.frames.maxData { maxDataPending = true }
         if packet.frames.maxStreamsBidi { maxStreamsBidiPending = true }
         if packet.frames.maxStreamsUni { maxStreamsUniPending = true }
-        for id in packet.frames.maxStreamData {
-            // A limit the peer never received is a limit it does not have, so
-            // the current one is announced again rather than the lost value.
-            streams[id]?.receive.announced = 0
-            markWritable(id)
+        if let extra = packet.frames.extra {
+            for id in extra.maxStreamData {
+                // A limit the peer never received is a limit it does not have, so
+                // the current one is announced again rather than the lost value.
+                streams[id]?.receive.announced = 0
+                markWritable(id)
+            }
+            for id in extra.resetStream {
+                streams[id]?.send.resetSent = false
+                markWritable(id)
+            }
+            for id in extra.stopSending {
+                streams[id]?.stopSendingSent = false
+                markWritable(id)
+            }
+            if let response = extra.pathResponse { pathResponsePending.append(response) }
         }
-        for id in packet.frames.resetStream {
-            streams[id]?.send.resetSent = false
-            markWritable(id)
-        }
-        for id in packet.frames.stopSending {
-            streams[id]?.stopSendingSent = false
-            markWritable(id)
-        }
-        if let response = packet.frames.pathResponse { pathResponsePending.append(response) }
     }
 }
 

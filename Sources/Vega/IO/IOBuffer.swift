@@ -125,6 +125,17 @@ public struct IOBuffer: ~Copyable, @unchecked Sendable {
         readable -= n
     }
 
+    /// Drop `n` readable bytes starting at `offset`, shifting trailing bytes down.
+    public mutating func removeSubrange(from offset: Int, count n: Int) {
+        precondition(offset >= 0 && n >= 0 && offset + n <= count, "removeSubrange out of bounds")
+        guard n > 0 else { return }
+        let trailing = count - offset - n
+        if trailing > 0 {
+            (base + offset).copyMemory(from: base + offset + n, byteCount: trailing)
+        }
+        readable -= n
+    }
+
     /// The readable bytes.
     @inlinable
     public func withUnsafeBytes<R, E: Error>(_ body: (UnsafeRawBufferPointer) throws(E) -> R) throws(E) -> R {

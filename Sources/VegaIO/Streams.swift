@@ -22,9 +22,16 @@ public protocol AsyncReader: ~Copyable {
     /// connection that waits with `receive()` costs no read buffer. Any
     /// other stream reads into a receive block (`read(into:)`).
     func receive() async throws(IOError) -> ReceivedBytes
+
+    /// Non-blocking read into `buffer`'s spare capacity: returns bytes read
+    /// (0 at EOF), or nil when nothing is immediately ready or unsupported.
+    func tryRead(into buffer: inout IOBuffer) throws(IOError) -> Int?
 }
 
 extension AsyncReader where Self: ~Copyable {
+    @inlinable
+    public func tryRead(into buffer: inout IOBuffer) throws(IOError) -> Int? { nil }
+
     public func receive() async throws(IOError) -> ReceivedBytes {
         var buffer = IOBuffer(capacity: ReceivedBytes.blockSize)
         _ = try await read(into: &buffer)
@@ -43,6 +50,9 @@ public protocol AsyncWriter: ~Copyable {
     /// Write all of `bytes`. They must stay valid until this returns.
     func write(_ bytes: UnsafeRawBufferPointer) async throws(IOError)
 
+    /// Write `first` then `second`, gathered into one vectored syscall when supported.
+    func write(_ first: UnsafeRawBufferPointer, _ second: UnsafeRawBufferPointer) async throws(IOError)
+
     /// Tell the peer nothing more is coming, keeping the reading side open:
     /// a TCP FIN, a QUIC stream's FIN, TLS's close_notify and then the
     /// transport's. Writes after it fail. A wrapper sends what it holds
@@ -57,6 +67,12 @@ extension AsyncWriter where Self: ~Copyable {
     public func write(_ buffer: borrowing IOBuffer) async throws(IOError) {
         let bytes = buffer.withUnsafeBytes { $0 }
         try await write(bytes)
+    }
+
+    @inlinable
+    public func write(_ first: UnsafeRawBufferPointer, _ second: UnsafeRawBufferPointer) async throws(IOError) {
+        if first.count > 0 { try await write(first) }
+        if second.count > 0 { try await write(second) }
     }
 }
 

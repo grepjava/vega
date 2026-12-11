@@ -79,7 +79,12 @@ public final class IOTimeoutTrigger: @unchecked Sendable {
     /// Fires the scope holding the trigger, or the next to take it.
     public func fire() {
         let scope = lock.withLock { s -> IODeadline? in
-            if let scope = s.scope { return scope }
+            if let scope = s.scope {
+                // A fire that found the scope may run after detach: mark lent
+                // under the lock so `end()` will not recycle this deadline.
+                scope.lent = true
+                return scope
+            }
             s.pending = true
             return nil
         }
@@ -87,12 +92,10 @@ public final class IOTimeoutTrigger: @unchecked Sendable {
     }
 
     @usableFromInline func attach(_ scope: IODeadline) {
-        // A fire that found the scope may run after it has ended: the
-        // deadline must not serve the task's next scope.
-        scope.lent = true
         let now = lock.withLock { s -> Bool in
             s.scope = scope
             defer { s.pending = false }
+            if s.pending { scope.lent = true }
             return s.pending
         }
         if now { scope.fire() }

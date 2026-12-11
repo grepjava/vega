@@ -23,30 +23,105 @@
 import VegaWire
 
 /// What a packet carried, so it can be sent again if it is lost.
+/// Stores the common single-stream 1-RTT packet inline with zero heap
+/// allocations and zero ARC traffic; rare multi-stream or control lists spill
+/// into an optional `Extra` box.
 package struct QUICSentFrames {
+    public typealias StreamFrame = (id: UInt64, low: UInt64, high: UInt64, fin: Bool)
+
+    package final class Extra {
+        public var moreStreams: [StreamFrame] = []
+        public var maxStreamData: [UInt64] = []
+        public var resetStream: [UInt64] = []
+        public var stopSending: [UInt64] = []
+        public var newConnectionIDs: [UInt64] = []
+        public var pathResponse: [UInt8]?
+
+        public init() {}
+
+        func copy() -> Extra {
+            let e = Extra()
+            e.moreStreams = moreStreams
+            e.maxStreamData = maxStreamData
+            e.resetStream = resetStream
+            e.stopSending = stopSending
+            e.newConnectionIDs = newConnectionIDs
+            e.pathResponse = pathResponse
+            return e
+        }
+    }
+
     public var crypto: (low: UInt64, high: UInt64)?
-    public var streams: [(id: UInt64, low: UInt64, high: UInt64, fin: Bool)] = []
-    /// Control frames that carry state rather than data. Each is re-queued
-    /// wholesale rather than by range.
-    public var handshakeDone = false
-    public var maxData = false
-    public var maxStreamsBidi = false
-    public var maxStreamsUni = false
-    public var maxStreamData: [UInt64] = []
-    public var resetStream: [UInt64] = []
-    public var stopSending: [UInt64] = []
-    public var newConnectionIDs: [UInt64] = []
-    public var pathResponse: [UInt8]?
-    public var ping = false
+    public var firstStream: StreamFrame?
+    package var extra: Extra?
+    /// Packed control flags: bit 0 handshakeDone, 1 maxData, 2 maxStreamsBidi, 3 maxStreamsUni, 4 ping.
+    public var flags: UInt8 = 0
 
     public init() {}
 
+    @inlinable public var handshakeDone: Bool {
+        get { flags & 0x01 != 0 }
+        set { if newValue { flags |= 0x01 } else { flags &= ~0x01 } }
+    }
+    @inlinable public var maxData: Bool {
+        get { flags & 0x02 != 0 }
+        set { if newValue { flags |= 0x02 } else { flags &= ~0x02 } }
+    }
+    @inlinable public var maxStreamsBidi: Bool {
+        get { flags & 0x04 != 0 }
+        set { if newValue { flags |= 0x04 } else { flags &= ~0x04 } }
+    }
+    @inlinable public var maxStreamsUni: Bool {
+        get { flags & 0x08 != 0 }
+        set { if newValue { flags |= 0x08 } else { flags &= ~0x08 } }
+    }
+    @inlinable public var ping: Bool {
+        get { flags & 0x10 != 0 }
+        set { if newValue { flags |= 0x10 } else { flags &= ~0x10 } }
+    }
+
+    @inline(__always)
+    private mutating func ensureExtra() -> Extra {
+        if extra == nil {
+            let e = Extra()
+            extra = e
+            return e
+        }
+        if !isKnownUniquelyReferenced(&extra) {
+            let e = extra!.copy()
+            extra = e
+            return e
+        }
+        return extra!
+    }
+
+    @inline(__always)
+    public mutating func addStream(_ frame: StreamFrame) {
+        if firstStream == nil {
+            firstStream = frame
+        } else {
+            ensureExtra().moreStreams.append(frame)
+        }
+    }
+
+    @inline(__always)
+    public func forEachStream(_ body: (StreamFrame) -> Void) {
+        if let first = firstStream {
+            body(first)
+            if let more = extra?.moreStreams {
+                for f in more { body(f) }
+            }
+        }
+    }
+
+    public mutating func addMaxStreamData(_ id: UInt64) { ensureExtra().maxStreamData.append(id) }
+    public mutating func addResetStream(_ id: UInt64) { ensureExtra().resetStream.append(id) }
+    public mutating func addStopSending(_ id: UInt64) { ensureExtra().stopSending.append(id) }
+    public mutating func setPathResponse(_ response: [UInt8]) { ensureExtra().pathResponse = response }
+
     @inlinable
     public var isEmpty: Bool {
-        crypto == nil && streams.isEmpty && !handshakeDone && !maxData
-            && !maxStreamsBidi && !maxStreamsUni && maxStreamData.isEmpty
-            && resetStream.isEmpty && stopSending.isEmpty && newConnectionIDs.isEmpty
-            && pathResponse == nil && !ping
+        crypto == nil && firstStream == nil && flags == 0 && extra == nil
     }
 }
 

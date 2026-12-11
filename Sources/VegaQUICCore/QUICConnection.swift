@@ -166,6 +166,10 @@ public struct QUICServerConfiguration {
     // MARK: Streams and flow control
 
     public internal(set) var streams: [UInt64: QUICStreamState] = [:]
+    /// Retired streams kept for reuse to avoid per-request class + ByteBuffer allocations.
+    private var freeStreams: [QUICStreamState] = []
+    /// Reusable packet-planning scratch for `nextDatagram` (at most 3 levels).
+    var plannedPackets: [PlannedPacket] = []
     var localParameters = QUICTransportParameters()
     var peerParameters = QUICTransportParameters()
 
@@ -382,6 +386,7 @@ public struct QUICServerConfiguration {
         nextReceiveKeys.destroy()
         previousReceiveKeys.destroy()
         for (_, stream) in streams { stream.destroy() }
+        for stream in freeStreams { stream.destroy() }
     }
 
     public func takeEvents() -> [QUICEvent] {
@@ -1089,7 +1094,7 @@ public struct QUICServerConfiguration {
         while i <= index {
             let newID = QUICStreamKind.id(index: UInt64(i), serverInitiated: !isServer,
                                           unidirectional: unidirectional)
-            let stream = QUICStreamState(id: newID)
+            let stream = acquireStream(id: newID)
             stream.receive.limit = unidirectional
                 ? localParameters.initialMaxStreamDataUni
                 : localParameters.initialMaxStreamDataBidiRemote
@@ -1117,7 +1122,7 @@ public struct QUICServerConfiguration {
         if next >= limit { return nil }
         let id = QUICStreamKind.id(index: next, serverInitiated: isServer,
                                    unidirectional: unidirectional)
-        let stream = QUICStreamState(id: id)
+        let stream = acquireStream(id: id)
         stream.send.limit = unidirectional
             ? peerParameters.initialMaxStreamDataUni
             : peerParameters.initialMaxStreamDataBidiRemote
@@ -1399,8 +1404,8 @@ public struct QUICServerConfiguration {
         if let range = packet.frames.crypto {
             cryptoSend[level.rawValue].acknowledge(range.low, range.high)
         }
-        for frame in packet.frames.streams {
-            guard let stream = streams[frame.id] else { continue }
+        packet.frames.forEachStream { frame in
+            guard let stream = streams[frame.id] else { return }
             let buffered = stream.send.data.readableBytes
             stream.send.acknowledge(frame.low, frame.high)
             if frame.fin { stream.send.finAcked = true }
@@ -1415,11 +1420,13 @@ public struct QUICServerConfiguration {
         // A stream whose last word was a reset or a STOP_SENDING carries no
         // stream frame to be acknowledged, so it retires here, once that
         // frame has arrived -- and not sooner, so a lost one is sent again.
-        for id in packet.frames.resetStream {
-            if let stream = streams[id], stream.isFinished { retireStream(id) }
-        }
-        for id in packet.frames.stopSending {
-            if let stream = streams[id], stream.isFinished { retireStream(id) }
+        if let extra = packet.frames.extra {
+            for id in extra.resetStream {
+                if let stream = streams[id], stream.isFinished { retireStream(id) }
+            }
+            for id in extra.stopSending {
+                if let stream = streams[id], stream.isFinished { retireStream(id) }
+            }
         }
         if packet.frames.handshakeDone { handshakeDonePending = false }
     }
@@ -1428,8 +1435,8 @@ public struct QUICServerConfiguration {
         if let range = packet.frames.crypto {
             cryptoSend[level.rawValue].declareLost(range.low, range.high)
         }
-        for frame in packet.frames.streams {
-            guard let stream = streams[frame.id] else { continue }
+        packet.frames.forEachStream { frame in
+            guard let stream = streams[frame.id] else { return }
             stream.send.declareLost(frame.low, frame.high)
             if frame.fin { stream.send.finSent = false }
             markWritable(frame.id)
@@ -1440,22 +1447,36 @@ public struct QUICServerConfiguration {
         if packet.frames.maxData { maxDataPending = true }
         if packet.frames.maxStreamsBidi { maxStreamsBidiPending = true }
         if packet.frames.maxStreamsUni { maxStreamsUniPending = true }
-        for id in packet.frames.maxStreamData { markWritable(id) }
-        for id in packet.frames.resetStream {
-            streams[id]?.send.resetSent = false
-            markWritable(id)
+        if let extra = packet.frames.extra {
+            for id in extra.maxStreamData { markWritable(id) }
+            for id in extra.resetStream {
+                streams[id]?.send.resetSent = false
+                markWritable(id)
+            }
+            for id in extra.stopSending {
+                streams[id]?.stopSendingSent = false
+                markWritable(id)
+            }
+            if let response = extra.pathResponse { pathResponsePending.append(response) }
         }
-        for id in packet.frames.stopSending {
-            streams[id]?.stopSendingSent = false
-            markWritable(id)
+    }
+
+    private func acquireStream(id: UInt64) -> QUICStreamState {
+        if let reused = freeStreams.popLast() {
+            reused.reset(id: id)
+            return reused
         }
-        if let response = packet.frames.pathResponse { pathResponsePending.append(response) }
+        return QUICStreamState(id: id)
     }
 
     func retireStream(_ id: UInt64) {
-        guard let stream = streams[id] else { return }
-        stream.destroy()
-        streams.removeValue(forKey: id)
+        guard let stream = streams.removeValue(forKey: id) else { return }
+        if freeStreams.count < 64 {
+            stream.reset(id: 0)
+            freeStreams.append(stream)
+        } else {
+            stream.destroy()
+        }
         writableSet.remove(id)
         // The peer may open another in its place.
         if !isLocal(id) {

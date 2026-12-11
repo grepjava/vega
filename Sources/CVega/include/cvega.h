@@ -106,6 +106,9 @@ typedef struct cv_io {
     /// uring driver: the socket's multishot receive (cv_rx), once
     /// `receive()` has armed one; closed with the socket.
     void *rx;
+    /// uring driver: a listener's multishot accept (cv_acc), once
+    /// `accept()` has armed one; closed with the listener.
+    void *acc;
 } cv_io;
 
 /// Drop one owner of an io that no driver frees (Network.framework
@@ -840,6 +843,17 @@ int cv_rx_unwait(cv_rx *rx, uintptr_t waiter);
 /// The socket is going: cancel the receive, give back what is queued, and
 /// free the cv_rx once the ring is done with it.
 void cv_rx_close(cv_rx *rx);
+
+/// One listener's multishot accept: a single IORING_OP_ACCEPT with
+/// IORING_ACCEPT_MULTISHOT that keeps accepting connections and queueing
+/// accepted fds (or -errno) for `accept()` on any worker.
+typedef struct cv_acc cv_acc;
+cv_acc *cv_acc_new(void);
+int cv_acc_arm(cv_acc *acc, cv_uring *r, int fd);
+int64_t cv_acc_take(cv_acc *acc);
+int cv_acc_wait(cv_acc *acc, uintptr_t waiter);
+int cv_acc_unwait(cv_acc *acc, uintptr_t waiter);
+void cv_acc_close(cv_acc *acc);
 
 /// A cv_io for an fd of a uring runtime (no registration), counted in
 /// *count until freed. NULL on ENOMEM.

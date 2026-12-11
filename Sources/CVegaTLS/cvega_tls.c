@@ -188,6 +188,7 @@ struct cv_tls {
     const unsigned char *in;
     size_t in_len;
     int eof; // and after in, the end of the peer's ciphertext
+    int retry_read; // set by bio_read when input ran dry (fast WANT_READ)
     // What the engine wrote, and the buffer taken to be sent meanwhile.
     struct cv_out out, taken;
 #if CV_KTLS
@@ -1234,9 +1235,11 @@ static int bio_read(BIO *b, char *buf, int len) {
     if (len <= 0) return 0;
     if (t->in_len == 0) {
         if (t->eof) return 0;
+        t->retry_read = 1;
         BIO_set_retry_read(b);
         return -1;
     }
+    t->retry_read = 0;
     size_t n = (size_t)len < t->in_len ? (size_t)len : t->in_len;
     memcpy(buf, t->in, n);
 #if CV_KTLS
@@ -1336,9 +1339,8 @@ cv_tls *cv_tls_new(cv_tls_ctx *c, const char *host, char *err, int errlen) {
     BIO_set_init(bio, 1);
     SSL_set_bio(t->ssl, bio, bio); // one reference, for both directions
     SSL_set_app_data(t->ssl, t);
-    // The engine's record buffers go while it holds nothing in them: an
-    // idle connection keeps none.
-    SSL_set_mode(t->ssl, SSL_MODE_RELEASE_BUFFERS);
+    // Keep record buffers warm across active keep-alive records instead of
+    // freeing and reallocating them on every read/write.
     if (c->server) {
         SSL_set_accept_state(t->ssl);
         return t;
@@ -1473,6 +1475,7 @@ static intptr_t read_step(cv_tls *t, void *buf, intptr_t len, int *drained) {
         *drained = t->in_len == 0 && !SSL_has_pending(t->ssl);
         return (intptr_t)n;
     }
+    if (t->retry_read && ERR_peek_error() == 0) return CV_TLS_WANT_READ;
     switch (SSL_get_error(t->ssl, r)) {
     case SSL_ERROR_ZERO_RETURN: return 0;
     case SSL_ERROR_WANT_READ:
@@ -1491,14 +1494,17 @@ static intptr_t read_step(cv_tls *t, void *buf, intptr_t len, int *drained) {
 }
 
 intptr_t cv_tls_read(cv_tls *t, const void *in, intptr_t in_len, void *buf, intptr_t len, cv_tls_status *st) {
-    enter(t, in, in_len);
+    t->in = in;
+    t->in_len = in && in_len > 0 ? (size_t)in_len : 0;
+    t->retry_read = 0;
     intptr_t r = read_step(t, buf, len, &st->drained);
     leave(t, in_len, st);
     return r;
 }
 
 intptr_t cv_tls_write(cv_tls *t, const void *buf, intptr_t len, cv_tls_status *st) {
-    enter(t, NULL, 0);
+    t->in = NULL;
+    t->in_len = 0;
     size_t n = 0;
     intptr_t r = 0;
     if (len > 0) {

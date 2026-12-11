@@ -487,19 +487,35 @@ final class TLSState: @unchecked Sendable {
             let chunk = min(bytes.count - done, TLSState.chunk)
             let at = base + done
             var st = cv_tls_status()
-            if engine({ cv_tls_write(tls, at, chunk, &st) }) < 0 { throw error() }
-            done += chunk
-            // flush(to:), written out: an async call fewer per write.
             var count = 0
-            while let ciphertext = engine({ cv_tls_take_output(tls, &count) }) {
+            var writeOK = true
+            var ciphertext: UnsafePointer<UInt8>? = engine {
+                if cv_tls_write(tls, at, chunk, &st) < 0 {
+                    writeOK = false
+                    return nil
+                }
+                return cv_tls_take_output(tls, &count)
+            }
+            if !writeOK { throw error() }
+            done += chunk
+            // flush(to:), written out: an async call fewer per write, and
+            // return + next take combined under one lock on split streams.
+            while let out = ciphertext {
                 do {
-                    try await transport.write(UnsafeRawBufferPointer(start: ciphertext, count: count))
+                    try await transport.write(UnsafeRawBufferPointer(start: out, count: count))
                 } catch {
                     engine { cv_tls_return_output(tls) }
                     throw error
                 }
-                engine { cv_tls_return_output(tls) }
-                if !isSplit { break }
+                if isSplit {
+                    ciphertext = engine {
+                        cv_tls_return_output(tls)
+                        return cv_tls_take_output(tls, &count)
+                    }
+                } else {
+                    engine { cv_tls_return_output(tls) }
+                    break
+                }
             }
         }
     }

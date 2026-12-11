@@ -32,7 +32,7 @@ import ucrt
 ///   for the grace period, then cancels the rest. It triggers
 ///   `shutdownToken` first: give that to `HTTP1Server` and `HTTP2Server`
 ///   (or watch it) to close keep-alive connections between requests.
-public final class TCPServer: Sendable {
+public final class TCPServer: @unchecked Sendable {
     public struct Configuration: Sendable {
         /// Accept loops, each with its own listener on the port. More than
         /// one implies `reusePort`. Windows has no SO_REUSEPORT: one there.
@@ -58,26 +58,33 @@ public final class TCPServer: Sendable {
         }
     }
 
-    private enum Slot: Sendable {
-        /// Counted, its task not yet recorded.
-        case starting
-        case running(Task<Void, Never>)
+    /// Long-lived connection task reused across accepted connections so churn
+    /// does not pay Swift Task creation, IOTaskHook setup, or Watch locking.
+    private final class ConnectionRunner: @unchecked Sendable {
+        var stream: TCPStream?
+        var waiter: UnsafeContinuation<Bool, Never>?
+        var task: Task<Void, Never>?
+        var activeIndex = -1
+
+        init(stream: consuming TCPStream) {
+            self.stream = consume stream
+        }
     }
 
-    /// Waited on by `wait` and `shutdown`. A connection opening or closing
-    /// changes it quietly (`Watch.modifyQuietly`): only the last one to
-    /// close once no accept loop runs can end a wait, and only that one
-    /// wakes the waiters. A server's `wait` is waited on for its whole life,
-    /// and a wake for every connection would cost each one a task switch.
-    private struct State: Sendable {
-        /// Set once open connections are being cancelled: late starters
-        /// cancel themselves.
+    private struct PoolState {
         var cancelling = false
-        var connections: [UInt64: Slot] = [:]
+        var idle: [ConnectionRunner] = []
+        var active: [ConnectionRunner] = []
+    }
+
+    /// Waited on by `wait` and `shutdown`.
+    private struct State: Sendable {
         var acceptorTasks: [Task<Void, Never>] = []
         var acceptorsRunning = 0
         var acceptError: IOError?
     }
+
+    private static let maxIdleRunners = 256
 
     /// The address the server listens on (its port, if bound to port 0).
     public let localAddress: SocketAddress
@@ -86,11 +93,18 @@ public final class TCPServer: Sendable {
     private let scheduler: Scheduler
     private let permits: Semaphore?
     private let state = Watch(State())
+    private let poolLock = RawLock()
+    private let pool = Guarded(PoolState())
     /// Triggered when `shutdown` begins (`configuration.shutdownToken`, if
     /// given).
     public let shutdownToken: ShutdownToken
-    private let nextID = Atomic<UInt64>(0)
     private let open = Atomic<Int>(0)
+    private let shuttingDown = Atomic<Bool>(false)
+
+    deinit {
+        pool.destroy()
+        poolLock.destroy()
+    }
 
     /// Listen on `host` and `port` (0 picks a free one) and serve each
     /// connection with `handler`, in its own task. Call from a task on a
@@ -197,7 +211,7 @@ public final class TCPServer: Sendable {
     /// `shutdown`, or an accept error) and no connection open. Throws
     /// `CancellationError` if the task is cancelled first.
     public func wait() async throws(CancellationError) {
-        try await waitUntil { $0.acceptorsRunning == 0 && $0.connections.isEmpty }
+        try await waitUntil { $0.acceptorsRunning == 0 && self.open.load(ordering: .sequentiallyConsistent) == 0 }
     }
 
     /// Stop accepting, give open connections up to `gracePeriod` to finish,
@@ -206,21 +220,37 @@ public final class TCPServer: Sendable {
         stopAccepting()
         if gracePeriod > .zero {
             _ = try? await Runtime.timeout(for: gracePeriod) { [self] in
-                try? await waitUntil { $0.connections.isEmpty }
+                try? await waitUntil { _ in self.open.load(ordering: .sequentiallyConsistent) == 0 }
             }
         }
-        var running: [Task<Void, Never>] = []
-        state.modify { s in
-            s.cancelling = true
-            for case .running(let task) in s.connections.values { running.append(task) }
+        let (idleWaiters, activeTasks) = poolLock.withLock { () -> ([UnsafeContinuation<Bool, Never>], [Task<Void, Never>]) in
+            let p = pool.pointer
+            p.pointee.cancelling = true
+            var waiters: [UnsafeContinuation<Bool, Never>] = []
+            waiters.reserveCapacity(p.pointee.idle.count)
+            for runner in p.pointee.idle {
+                if let w = runner.waiter {
+                    runner.waiter = nil
+                    waiters.append(w)
+                }
+            }
+            p.pointee.idle.removeAll(keepingCapacity: false)
+            var tasks: [Task<Void, Never>] = []
+            tasks.reserveCapacity(p.pointee.active.count)
+            for runner in p.pointee.active {
+                if let t = runner.task { tasks.append(t) }
+            }
+            return (waiters, tasks)
         }
-        for task in running { task.cancel() }
+        for w in idleWaiters { w.resume(returning: false) }
+        for task in activeTasks { task.cancel() }
         // A cancelled caller stops waiting; the connections are cancelled
         // already and end on their own.
         try? await wait()
     }
 
     private func stopAccepting() {
+        shuttingDown.store(true, ordering: .sequentiallyConsistent)
         shutdownToken.trigger()
         var acceptors: [Task<Void, Never>] = []
         state.modify { acceptors = $0.acceptorTasks }
@@ -246,7 +276,12 @@ public final class TCPServer: Sendable {
         state.modify { $0.acceptorsRunning += 1 }
         let task = scheduler.task { [self] in
             await IOTaskHook.run { await acceptLoop(box.take()) }
-            state.modify { $0.acceptorsRunning -= 1 }
+            state.modify {
+                $0.acceptorsRunning -= 1
+                if $0.acceptorsRunning == 0 {
+                    self.shuttingDown.store(true, ordering: .sequentiallyConsistent)
+                }
+            }
         }
         state.modify { $0.acceptorTasks.append(task) }
         // stopAccepting sets the flag before reading the tasks: one of the
@@ -305,31 +340,95 @@ public final class TCPServer: Sendable {
     }
 
     private func start(_ stream: consuming TCPStream) {
-        let id = nextID.add(1, ordering: .relaxed).newValue
-        open.add(1, ordering: .relaxed)
-        state.modifyQuietly { $0.connections[id] = .starting }
-        let box = Handoff(stream)
-        let handler = handler
+        open.add(1, ordering: .sequentiallyConsistent)
+        var pending: TCPStream? = stream
+        var resumed: UnsafeContinuation<Bool, Never>? = nil
+        var created: ConnectionRunner? = nil
+        var rejected = false
+        poolLock.withLock {
+            let p = pool.pointer
+            if p.pointee.cancelling {
+                rejected = true
+                return
+            }
+            if let runner = p.pointee.idle.popLast() {
+                runner.stream = pending.take()
+                resumed = runner.waiter
+                runner.waiter = nil
+                return
+            }
+            let runner = ConnectionRunner(stream: pending.take()!)
+            runner.activeIndex = p.pointee.active.count
+            p.pointee.active.append(runner)
+            created = runner
+        }
+        if rejected {
+            let remaining = open.subtract(1, ordering: .sequentiallyConsistent).newValue
+            permits?.release()
+            if remaining == 0 && shuttingDown.load(ordering: .sequentiallyConsistent) {
+                state.modify { _ in }
+            }
+            return
+        }
+        if let resumed {
+            resumed.resume(returning: true)
+            return
+        }
+        guard let runner = created else { return }
         // Detached: the accept loop's task-locals -- its own I/O hook among
         // them -- are nothing the connection's task can use.
-        let task = scheduler.detachedTask { [self] in
-            await IOTaskHook.run { await handler(box.take()) }
-            open.subtract(1, ordering: .relaxed)
-            permits?.release()
-            let drained = state.modifyQuietly { s -> Bool in
-                s.connections[id] = nil
-                return s.connections.isEmpty && s.acceptorsRunning == 0
+        let task = scheduler.detachedTask { [self, runner] in
+            await IOTaskHook.run { await self.runConnectionLoop(runner) }
+        }
+        let cancel = poolLock.withLock { () -> Bool in
+            let p = pool.pointer
+            guard runner.activeIndex >= 0 else { return false }
+            runner.task = task
+            return p.pointee.cancelling
+        }
+        if cancel { task.cancel() }
+    }
+
+    private func runConnectionLoop(_ runner: ConnectionRunner) async {
+        let handler = handler
+        while true {
+            if let stream = runner.stream.take() {
+                await handler(stream)
+                let remaining = open.subtract(1, ordering: .sequentiallyConsistent).newValue
+                permits?.release()
+                if remaining == 0 && shuttingDown.load(ordering: .sequentiallyConsistent) {
+                    state.modify { _ in }
+                }
             }
-            if drained == true { state.modify { _ in } }
+            if Task.isCancelled { break }
+            let more = await withUnsafeContinuation { (c: UnsafeContinuation<Bool, Never>) in
+                let keep = poolLock.withLock { () -> Bool in
+                    let p = pool.pointer
+                    if p.pointee.cancelling || p.pointee.idle.count >= Self.maxIdleRunners {
+                        return false
+                    }
+                    runner.waiter = c
+                    p.pointee.idle.append(runner)
+                    return true
+                }
+                if !keep { c.resume(returning: false) }
+            }
+            cv_tsan_acquire(cv_task_current())
+            if !more { break }
         }
-        // Recorded unless it already finished; cancelled if shutdown got
-        // there first.
-        let cancel = state.modifyQuietly { s -> Bool in
-            guard s.connections[id] != nil else { return false }
-            s.connections[id] = .running(task)
-            return s.cancelling
+        poolLock.withLock {
+            let p = pool.pointer
+            let idx = runner.activeIndex
+            if idx >= 0 && idx < p.pointee.active.count {
+                let last = p.pointee.active.removeLast()
+                if idx < p.pointee.active.count {
+                    p.pointee.active[idx] = last
+                    last.activeIndex = idx
+                }
+                runner.activeIndex = -1
+            }
+            runner.task = nil
         }
-        if cancel == true { task.cancel() }
     }
 }
 

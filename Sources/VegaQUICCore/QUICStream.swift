@@ -253,6 +253,23 @@ import VegaWire
     /// How much more the peer may send before it needs a new limit.
     @inlinable public var window: UInt64 { limit > highWater ? limit - highWater : 0 }
 
+    public mutating func reset() {
+        if ready.allocatedCapacity > 64 * 1024 {
+            ready.destroy()
+            ready = ByteBuffer()
+        } else {
+            ready.clear()
+        }
+        received = 0
+        early.removeAll(keepingCapacity: true)
+        highWater = 0
+        limit = 0
+        announced = 0
+        finalSize = nil
+        finished = false
+        delivered = false
+    }
+
     public mutating func destroy() {
         ready.destroy()
         early.removeAll()
@@ -342,6 +359,25 @@ import VegaWire
         }
     }
 
+    public mutating func reset() {
+        if data.allocatedCapacity > 64 * 1024 {
+            data.destroy()
+            data = ByteBuffer()
+        } else {
+            data.clear()
+        }
+        base = 0
+        sent = 0
+        acked.clear()
+        lost.clear()
+        limit = 0
+        finQueued = false
+        finSent = false
+        finAcked = false
+        resetCode = nil
+        resetSent = false
+    }
+
     public mutating func destroy() {
         data.destroy()
     }
@@ -349,7 +385,7 @@ import VegaWire
 
 /// A stream as the connection sees it.
 @_spi(Garuda) public final class QUICStreamState {
-    public let id: UInt64
+    public internal(set) var id: UInt64
     public var receive = QUICReceiveStream()
     public var send = QUICSendStream()
     /// The peer asked us to stop sending; the code it gave.
@@ -384,6 +420,17 @@ import VegaWire
         // RESET_STREAM went out.
         let sendDone = send.resetCode != nil ? send.resetSent : send.isDrained
         return recvDone && sendDone
+    }
+
+    func reset(id: UInt64) {
+        self.id = id
+        receive.reset()
+        send.reset()
+        stopSending = nil
+        stopSendingQueued = nil
+        stopSendingSent = false
+        closed = false
+        released = false
     }
 
     public func destroy() {

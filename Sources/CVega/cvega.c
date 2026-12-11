@@ -2029,6 +2029,11 @@ int cv_tcp_listen(const char *host, int port, int backlog, int reuse_port, int *
 #ifdef SO_REUSEPORT
         if (reuse_port) setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
 #endif
+#if defined(__linux__)
+        // Linux inherits TCP_NODELAY from the listening socket onto every
+        // accepted child socket, saving a setsockopt syscall per connection.
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+#endif
         if (bind(fd, a->ai_addr, a->ai_addrlen) == 0 && (backlog < 0 || listen(fd, backlog) == 0)) {
             *err = 0;
             break;
@@ -2084,8 +2089,10 @@ static int accept_nb(int fd, int *err) {
 int cv_tcp_accept(int fd, int *err) {
     int c = accept_nb(fd, err);
     if (c < 0) return -1;
+#if !defined(__linux__)
     int one = 1;
     setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+#endif
     return c;
 }
 
@@ -3789,7 +3796,7 @@ struct cv_uring_op {
     uintptr_t waiter;
     int64_t res;         // a completion that came while a cancel was queued
     struct cv_rx *rx;    // a multishot receive's: its completions go there
-    char pad[8];
+    struct cv_acc *acc;  // a multishot accept's: its completions go there
 };
 _Static_assert(sizeof(cv_uring_op) == 64, "one slot per cache line");
 
@@ -4164,6 +4171,7 @@ static inline void add_wake(cv_uring *r, uintptr_t waiter, int64_t res) {
 }
 
 static void rx_complete(cv_uring *r, cv_uring_op *op, int64_t res, unsigned flags);
+static void acc_complete(cv_uring *r, cv_uring_op *op, int64_t res, unsigned flags);
 static void bufs_offer(cv_uring *r, unsigned bid);
 
 /// A completion's result with the buffer it came in, encoded (see cvega.h).
@@ -4183,6 +4191,10 @@ static inline int64_t take_buffer(cv_uring *r, int64_t res, unsigned flags) {
 static void complete(cv_uring *r, cv_uring_op *op, int64_t res, unsigned flags) {
     if (op->rx) {
         rx_complete(r, op, res, flags);
+        return;
+    }
+    if (op->acc) {
+        acc_complete(r, op, res, flags);
         return;
     }
     res = take_buffer(r, res, flags);
@@ -4230,6 +4242,9 @@ static void drain_cancels(cv_uring *r) {
                 // A multishot receive's last completion: it woke its reader
                 // already, and only the slot was left.
                 op->rx = NULL;
+                op_free(r, op, s);
+            } else if (op->acc) {
+                op->acc = NULL;
                 op_free(r, op, s);
             } else {
                 add_wake(r, op->waiter, op->res);
@@ -4715,12 +4730,181 @@ cv_io *cv_uring_io_new(int fd, int *count) {
     return io;
 }
 
+#ifdef __linux__
+#ifndef IORING_ACCEPT_MULTISHOT
+#define IORING_ACCEPT_MULTISHOT (1U << 0)
+#endif
+#define CV_ACC_HIGH 64
+
+struct cv_acc {
+    _Atomic int lock;
+    cv_uring *ring;
+    cv_uring_op *op;
+    uint64_t gen;
+    uintptr_t waiter;
+    int64_t *q;
+    unsigned head, count, cap;
+    int closed, pausing;
+    int refs;
+};
+
+static inline void acc_lock(cv_acc *acc) {
+    while (atomic_exchange_explicit(&acc->lock, 1, memory_order_acquire)) {
+        while (atomic_load_explicit(&acc->lock, memory_order_relaxed)) sched_yield();
+    }
+}
+
+static inline void acc_unlock(cv_acc *acc) { atomic_store_explicit(&acc->lock, 0, memory_order_release); }
+
+static void acc_free(cv_acc *acc) {
+    free(acc->q);
+    free(acc);
+}
+
+cv_acc *cv_acc_new(void) {
+    cv_acc *acc = calloc(1, sizeof *acc);
+    if (acc) acc->refs = 1;
+    return acc;
+}
+
+static void acc_push(cv_acc *acc, int64_t res) {
+    if (acc->count == acc->cap) {
+        unsigned cap = acc->cap ? acc->cap * 2 : 16;
+        int64_t *q = malloc(cap * sizeof *q);
+        if (!q) abort();
+        for (unsigned i = 0; i < acc->count; i++) q[i] = acc->q[(acc->head + i) % acc->cap];
+        free(acc->q);
+        acc->q = q;
+        acc->cap = cap;
+        acc->head = 0;
+    }
+    acc->q[(acc->head + acc->count) % acc->cap] = res;
+    acc->count++;
+}
+
+int cv_acc_arm(cv_acc *acc, cv_uring *r, int fd) {
+    acc_lock(acc);
+    if (acc->ring || acc->closed) {
+        acc_unlock(acc);
+        return EBUSY;
+    }
+    uint64_t gen;
+    cv_uring_op *op = submit_op(r, 0, &gen, IORING_OP_ACCEPT, fd, 0, 0);
+    struct io_uring_sqe *sqe = &r->sqes[r->sq_tail & r->sq_mask];
+    sqe->accept_flags = SOCK_NONBLOCK | SOCK_CLOEXEC;
+    sqe->ioprio = IORING_ACCEPT_MULTISHOT;
+    op->acc = acc;
+    acc->ring = r;
+    acc->op = op;
+    acc->gen = gen;
+    acc->refs++;
+    push_sqe(r);
+    acc_unlock(acc);
+    return 0;
+}
+
+int64_t cv_acc_take(cv_acc *acc) {
+    acc_lock(acc);
+    int64_t res;
+    if (acc->count) {
+        res = acc->q[acc->head];
+        acc->head = (acc->head + 1) % acc->cap;
+        acc->count--;
+    } else if (acc->ring) {
+        res = CV_RX_WAIT;
+    } else {
+        res = CV_RX_IDLE;
+    }
+    acc_unlock(acc);
+    return res;
+}
+
+int cv_acc_wait(cv_acc *acc, uintptr_t waiter) {
+    acc_lock(acc);
+    int waits = acc->count == 0 && acc->ring != NULL;
+    if (waits) acc->waiter = waiter;
+    acc_unlock(acc);
+    return waits;
+}
+
+int cv_acc_unwait(cv_acc *acc, uintptr_t waiter) {
+    acc_lock(acc);
+    int taken = acc->waiter == waiter && waiter != 0;
+    if (taken) acc->waiter = 0;
+    acc_unlock(acc);
+    return taken;
+}
+
+void cv_acc_close(cv_acc *acc) {
+    acc_lock(acc);
+    acc->closed = 1;
+    for (unsigned i = 0; i < acc->count; i++) {
+        int64_t r = acc->q[(acc->head + i) % acc->cap];
+        if (r >= 0) close((int)r);
+    }
+    acc->count = 0;
+    if (acc->ring && !acc->pausing) cv_uring_cancel(acc->op, acc->gen);
+    int last = --acc->refs == 0;
+    acc_unlock(acc);
+    if (last) acc_free(acc);
+}
+
+static void acc_complete(cv_uring *r, cv_uring_op *op, int64_t res, unsigned flags) {
+    cv_acc *acc = op->acc;
+    int more = (flags & IORING_CQE_F_MORE) != 0;
+    acc_lock(acc);
+    if (acc->closed) {
+        if (res >= 0) close((int)res);
+    } else if (res >= 0 || res != -ECANCELED) {
+        acc_push(acc, res);
+        if (more && acc->count >= CV_ACC_HIGH && !acc->pausing) {
+            acc->pausing = 1;
+            cancel_op(op, acc->gen, 0);
+        }
+    }
+    uintptr_t waiter = 0;
+    if (acc->waiter && (acc->count || !more)) {
+        waiter = acc->waiter;
+        acc->waiter = 0;
+    }
+    int last = 0;
+    if (!more) {
+        acc->ring = NULL;
+        acc->op = NULL;
+        acc->pausing = 0;
+        last = --acc->refs == 0;
+    }
+    acc_unlock(acc);
+    if (waiter) add_wake(r, waiter, 0);
+    if (!more) {
+        uint64_t s = atomic_load_explicit(&op->state, memory_order_acquire);
+        for (;;) {
+            if ((s & 7) == OP_CANCEL_REQ) {
+                atomic_store_explicit(&op->state, (s & ~(uint64_t)7) | OP_DONE_DEFERRED,
+                                      memory_order_release);
+                break;
+            }
+            uint64_t freed = ((s >> 3) + 1) << 3 | OP_FREE;
+            if (atomic_compare_exchange_weak_explicit(&op->state, &s, freed, memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+                op->acc = NULL;
+                op->next_free = r->free;
+                r->free = op;
+                break;
+            }
+        }
+        if (last) acc_free(acc);
+    }
+}
+#endif
+
 void cv_uring_io_release(cv_io *io) {
     if (__atomic_sub_fetch(&io->refs, 1, __ATOMIC_ACQ_REL) != 0) return; // the other half has it
     int *count = io->count;
 #ifdef __linux__
     // Before the close: the fd must not be reused while the cancel is out.
     if (io->rx) cv_rx_close(io->rx);
+    if (io->acc) cv_acc_close(io->acc);
 #endif
     close(io->fd);
     free(io);
@@ -4728,8 +4912,12 @@ void cv_uring_io_release(cv_io *io) {
 }
 
 void cv_tcp_accepted(int fd) {
+#if !defined(__linux__)
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+#else
+    (void)fd;
+#endif
 }
 
 // ---- signals -------------------------------------------------------------

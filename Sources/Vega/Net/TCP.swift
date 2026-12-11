@@ -175,6 +175,14 @@ public struct TCPStream: ~Copyable, Sendable {
         if status != 0 { try await reg.writeRest(a, b, sent: sent, status: status) }
     }
 
+    /// Write `first`, then `second`, in one vectored syscall where the socket has room.
+    @inlinable
+    public func write(_ first: UnsafeRawBufferPointer, _ second: UnsafeRawBufferPointer) async throws(IOError) {
+        var status: Int32 = 0
+        let sent = reg.sendNow(first, second, &status)
+        if status != 0 { try await reg.writeRest(first, second, sent: sent, status: status) }
+    }
+
     /// Write all of `parts` in order, gathered into as few system calls as
     /// possible. They must stay valid until this returns.
     @inlinable

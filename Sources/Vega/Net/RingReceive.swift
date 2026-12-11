@@ -80,6 +80,61 @@ extension IORegistration {
         }
     }
 
+    private var acc: OpaquePointer? {
+        io.pointee.acc.map { OpaquePointer($0) }
+    }
+
+    /// Multishot accept on the io_uring driver, or nil to fall back to
+    /// single-shot accept (not on a ring worker, or kernel lacks multishot accept).
+    func acceptOnRing() async throws(IOError) -> Int32? {
+        var acc = self.acc
+        if acc == nil {
+            guard driver == nil, owner != nil, URing.current != nil else { return nil }
+            guard let made = cv_acc_new() else { return nil }
+            io.pointee.acc = UnsafeMutableRawPointer(made)
+            acc = made
+        }
+        let a = acc.unsafelyUnwrapped
+        while true {
+            let res = cv_acc_take(a)
+            if res == rxIdle {
+                guard let current = URing.current, cv_acc_arm(a, current, fd) == 0 else { return nil }
+                continue
+            }
+            if res == rxWait {
+                try await waitAccepted(a)
+                continue
+            }
+            if res >= 0 {
+                return Int32(res)
+            }
+            switch Int32(-res) {
+            case EINVAL, EOPNOTSUPP: return nil
+            case ECONNABORTED, EPROTO, EINTR, EAGAIN: continue
+            case ECANCELED: throw .cancelled
+            default: throw IOError(code: Int32(-res))
+            }
+        }
+    }
+
+    private func waitAccepted(_ acc: OpaquePointer) async throws(IOError) {
+        let res = await withIOInterrupt { arm in
+            await withUnsafeContinuation { (c: UnsafeContinuation<Int64, Never>) in
+                let waiter = unsafeBitCast(c, to: UInt.self)
+                guard cv_acc_wait(acc, waiter) != 0 else {
+                    c.resume(returning: 0)
+                    return
+                }
+                let interrupt = IOInterrupt.acc(acc, waiter)
+                if !arm(interrupt) { interrupt.fire() }
+            }
+        }
+        if res == -Int64(ECANCELED) {
+            if !Task.isCancelled, IODeadline.active?.hasFired == true { throw .timedOut }
+            throw .cancelled
+        }
+    }
+
     /// Wait for `rx`'s next completion (or the end of the receive).
     private func waitReceived(_ rx: OpaquePointer) async throws(IOError) {
         let res = await withIOInterrupt { arm in
