@@ -1,5 +1,30 @@
 # Releases
 
+## 1.1.1 — 2026-12-12
+
+Hot-path additions and transport/QUIC optimizations for Garuda 2.2.1.
+
+- **Multishot io_uring accept.** On Linux io_uring, listeners arm a single
+  `IORING_ACCEPT_MULTISHOT` request (`cv_acc`) that queues accepted file
+  descriptors for `accept()` on any worker.
+- **Vectored writes and non-blocking reads on stream protocols.**
+  `AsyncWriter` gains a two-buffer `write(_:_:)` (gathered into one vectored
+  syscall when supported, with a default fallback), `AsyncReader` adds a
+  default `tryRead(into:)` returning `nil`, and `IOBuffer` adds
+  `removeSubrange(from:count:)`.
+- **Warmer TLS read/write path.** `CVegaTLS` keeps record buffers warm across
+  active keep-alive records, takes a fast `WANT_READ` path when input runs
+  dry, and `TLSStream` combines ciphertext output take/return under one lock
+  on split streams.
+- **Allocation-free QUIC stream and frame reuse.** `QUICConnectionState`
+  reuses retired `QUICStreamState` instances and packet-planning scratch;
+  `QUICSentFrames` stores single-stream 1-RTT packet metadata inline without
+  heap allocation.
+- **`IOTimeoutTrigger` and `IOInterrupt` fast paths** avoid marking deadlines
+  lent unless a fire actually raced with attach.
+
+---
+
 ## 1.1.0 — 2026-10-21
 
 Idle connections hold no read buffer. All of it is additions; nothing that
