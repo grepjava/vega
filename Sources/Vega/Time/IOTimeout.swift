@@ -235,7 +235,7 @@ struct IODeadlineScope: Sendable {
 /// time with that wait's `IOInterrupt`, and the timer, on another thread,
 /// fires it (see `IOInterruptSlot`).
 @usableFromInline
-final class IODeadline: IOInterruptSlot, @unchecked Sendable {
+class IODeadline: IOInterruptSlot, @unchecked Sendable {
     /// Spelled out rather than `@TaskLocal`, so inlinable code can bind it.
     @usableFromInline static let current = TaskLocal<IODeadline?>(wrappedValue: nil)
 
@@ -258,7 +258,233 @@ final class IODeadline: IOInterruptSlot, @unchecked Sendable {
     /// for a task without an `IOTaskHook`.
     @inline(__always) static var bound: IODeadline? {
         guard let d = current.get(), d.owner == cv_task_current() else { return nil }
+        if let r = d as? ResettableIODeadline, r.targetNanos.load(ordering: .relaxed) == .max { return nil }
         return d
+    }
+}
+
+/// A reusable I/O deadline that can be extended or cleared across many waits
+/// without inserting and removing a `TimerWheel` entry on every wait.
+///
+/// When `set(for:)` moves the deadline forward while a wheel entry is already
+/// armed at an earlier tick, it only stores the new target timestamp. When
+/// that wheel entry eventually fires, `timerFired` checks the target and
+/// lazily re-arms it once rather than churning the wheel on every I/O call.
+@usableFromInline
+final class ResettableIODeadline: IODeadline, @unchecked Sendable {
+    private let rearmLock = RawLock()
+    /// Desired deadline in runtime-clock nanoseconds; `.max` = disarmed, `0` = scope ended.
+    @usableFromInline let targetNanos = Atomic<UInt64>(.max)
+    /// Wheel tick currently scheduled in `TimerWheel`, or `.max` if none.
+    @usableFromInline let armedAtNanos = Atomic<UInt64>(.max)
+    private var handle: TimerHandle? = nil
+    private var sleeper: Task<Void, any Error>? = nil
+    let scheduler: Unmanaged<Scheduler>?
+    let hook: Unmanaged<IOTaskHook>?
+    let previous: Unmanaged<IODeadline>?
+
+    init(owner: UnsafeMutableRawPointer?, scheduler: Unmanaged<Scheduler>?,
+         hook: Unmanaged<IOTaskHook>?, previous: Unmanaged<IODeadline>?) {
+        self.scheduler = scheduler
+        self.hook = hook
+        self.previous = previous
+        super.init(owner: owner)
+    }
+
+    @usableFromInline var onHook: Bool { hook != nil }
+
+    deinit {
+        rearmLock.destroy()
+    }
+
+    /// Arm or extend the deadline to `duration` from now.
+    @inline(__always)
+    @usableFromInline func set(for duration: Duration) {
+        let ns = UInt64(clamping: Scheduler.nanoseconds(duration))
+        if let scheduler {
+            let now = scheduler._withUnsafeGuaranteedRef { $0.clock.now }
+            let target = ns > UInt64.max - 1 - now ? UInt64.max - 1 : now &+ ns
+            hook?._withUnsafeGuaranteedRef { $0.deadlineUnmanaged = .passUnretained(self) }
+            targetNanos.store(target, ordering: .sequentiallyConsistent)
+            if !hasFired && target >= armedAtNanos.load(ordering: .sequentiallyConsistent) {
+                return
+            }
+            setSlow(target: target, now: now, scheduler: scheduler)
+        } else {
+            setFallback(ns: ns)
+        }
+    }
+
+    /// Disarm the deadline until the next `set(for:)`.
+    @inline(__always)
+    @usableFromInline func clear() {
+        targetNanos.store(.max, ordering: .releasing)
+        hook?._withUnsafeGuaranteedRef { $0.deadlineUnmanaged = previous }
+        if hasFired {
+            rearmLock.withLock {
+                if targetNanos.load(ordering: .acquiring) == .max { resetFired() }
+            }
+        }
+    }
+
+    @inline(never)
+    private func setSlow(target: UInt64, now: UInt64, scheduler: Unmanaged<Scheduler>) {
+        let s = scheduler.takeUnretainedValue()
+        let shard = s.currentShard
+        rearmLock.lock()
+        if hasFired { resetFired() }
+        targetNanos.store(target, ordering: .sequentiallyConsistent)
+        if armedAtNanos.load(ordering: .relaxed) > target {
+            armInWheelLocked(target: target, now: now, scheduler: s, shard: shard)
+        }
+        rearmLock.unlock()
+    }
+
+    @inline(never)
+    private func setFallback(ns: UInt64) {
+        rearmLock.lock()
+        sleeper?.cancel()
+        if hasFired { resetFired() }
+        let now = cv_now_ns()
+        let target = ns > UInt64.max - 1 - now ? UInt64.max - 1 : now &+ ns
+        targetNanos.store(target, ordering: .sequentiallyConsistent)
+        let fired = self
+        sleeper = Task {
+            try await Task.sleep(for: .nanoseconds(Int64(clamping: ns)))
+            fired.rearmLock.lock()
+            let t = fired.targetNanos.load(ordering: .sequentiallyConsistent)
+            if t != 0 && t != .max && cv_now_ns() >= t {
+                fired.fire()
+            }
+            fired.rearmLock.unlock()
+        }
+        rearmLock.unlock()
+    }
+
+    private func armInWheelLocked(target: UInt64, now: UInt64, scheduler: Scheduler, shard: Int) {
+        if let old = handle {
+            handle = nil
+            if scheduler.timers.remove(old) {
+                Unmanaged.passUnretained(self).release()
+            }
+        }
+        let retained = Unmanaged.passRetained(self)
+        if let h = scheduler.addResettableTimer(retained, deadline: target, now: now, shard: shard) {
+            handle = h
+            armedAtNanos.store(target, ordering: .sequentiallyConsistent)
+        } else {
+            armedAtNanos.store(.max, ordering: .sequentiallyConsistent)
+            fire()
+        }
+    }
+
+    func timerFired(on scheduler: Scheduler, shard: Int) {
+        let now = scheduler.clock.now
+        rearmLock.lock()
+        handle = nil
+        let target = targetNanos.load(ordering: .sequentiallyConsistent)
+        if target == 0 || target == .max {
+            armedAtNanos.store(.max, ordering: .sequentiallyConsistent)
+            let t2 = targetNanos.load(ordering: .sequentiallyConsistent)
+            if t2 == 0 || t2 == .max {
+                rearmLock.unlock()
+                return
+            }
+            armInWheelLocked(target: t2, now: now, scheduler: scheduler, shard: shard)
+            rearmLock.unlock()
+            return
+        }
+        if target > now {
+            armInWheelLocked(target: target, now: now, scheduler: scheduler, shard: shard)
+            rearmLock.unlock()
+            return
+        }
+        armedAtNanos.store(.max, ordering: .sequentiallyConsistent)
+        fire()
+        rearmLock.unlock()
+    }
+
+    @usableFromInline func end() {
+        hook?._withUnsafeGuaranteedRef { $0.deadlineUnmanaged = previous }
+        rearmLock.lock()
+        targetNanos.store(0, ordering: .sequentiallyConsistent)
+        if let scheduler, let old = handle {
+            handle = nil
+            if scheduler._withUnsafeGuaranteedRef({ $0.timers.remove(old) }) {
+                Unmanaged.passUnretained(self).release()
+            }
+        }
+        armedAtNanos.store(.max, ordering: .relaxed)
+        sleeper?.cancel()
+        sleeper = nil
+        rearmLock.unlock()
+    }
+}
+
+/// Handle to a reusable I/O timeout scope created by
+/// `Runtime.withResettableIOTimeout(_:)`.
+public struct IOTimeoutHandle: @unchecked Sendable {
+    @usableFromInline let state: Unmanaged<ResettableIODeadline>
+
+    @usableFromInline init(_ state: Unmanaged<ResettableIODeadline>) {
+        self.state = state
+    }
+
+    /// Arm or extend the timeout to `duration` from now.
+    @inline(__always)
+    public func set(for duration: Duration) {
+        state._withUnsafeGuaranteedRef { $0.set(for: duration) }
+    }
+
+    /// Disarm the timeout until the next `set(for:)`.
+    @inline(__always)
+    public func clear() {
+        state._withUnsafeGuaranteedRef { $0.clear() }
+    }
+}
+
+extension Runtime {
+    /// Run `body` with a reusable I/O timeout handle. Unlike `withIOTimeout`,
+    /// the handle can be armed and cleared across many waits (such as an
+    /// HTTP keep-alive loop) without inserting and removing a timer on every
+    /// operation.
+    @inlinable
+    public static func withResettableIOTimeout<T: ~Copyable, E: Error>(
+        _ body: (IOTimeoutHandle) async throws(E) -> T
+    ) async throws(E) -> T {
+        let state = ResettableIODeadline.create()
+        defer {
+            state._withUnsafeGuaranteedRef { $0.end() }
+            state.release()
+        }
+        let handle = IOTimeoutHandle(state)
+        if state._withUnsafeGuaranteedRef({ $0.onHook }) {
+            return try await body(handle)
+        }
+        var result: Result<T, E>? = nil
+        await IODeadline.current.withValue(state.takeUnretainedValue(), operation: { () async -> Void in
+            do throws(E) {
+                result = .success(try await body(handle))
+            } catch {
+                result = .failure(error)
+            }
+        })
+        switch result.take()! {
+        case .success(let value): return value
+        case .failure(let error): throw error
+        }
+    }
+}
+
+extension ResettableIODeadline {
+    @usableFromInline static func create() -> Unmanaged<ResettableIODeadline> {
+        let scheduler: Unmanaged<Scheduler>? = Worker.current?._withUnsafeGuaranteedRef { w in
+            w.owner.map { Unmanaged<Scheduler>.fromOpaque($0) }
+        }
+        let hook = IOTaskHook.activeUnmanaged
+        let previous = hook?._withUnsafeGuaranteedRef { $0.deadlineUnmanaged }
+        return .passRetained(ResettableIODeadline(owner: cv_task_current(), scheduler: scheduler,
+                                                  hook: hook, previous: previous))
     }
 }
 

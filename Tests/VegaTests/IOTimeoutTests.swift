@@ -173,3 +173,118 @@ struct IOTimeoutTests {
         #expect(isBoom)
     }
 }
+
+@Suite("Runtime.withResettableIOTimeout")
+struct ResettableIOTimeoutTests {
+    /// Extending and clearing across many reads keeps a single wheel entry and
+    /// unlinks it when the scope ends.
+    @Test func extendsAndClearsWithoutChurn() throws {
+        let rt = Runtime(workers: 2)
+        defer { rt.shutdown() }
+        let (reads, timersDuring, timersAfter) = try rt.block { () async throws(IOError) -> (Int, Int, Int) in
+            let pair = try await connectedPair()
+            let client = pair.client, server = pair.server
+            var buffer = IOBuffer(capacity: 8)
+            var reads = 0
+            var timersDuring = -1
+            try await Runtime.withResettableIOTimeout { timeout throws(IOError) in
+                for i in 0..<10 {
+                    try await server.write(byte(UInt8(i)))
+                    timeout.set(for: .seconds(10))
+                    let n = try await client.read(into: &buffer)
+                    timeout.clear()
+                    buffer.clear()
+                    reads += n
+                    if i == 9 { timersDuring = rt.scheduler.timers.count }
+                }
+            }
+            return (reads, timersDuring, rt.scheduler.timers.count)
+        }
+        #expect(reads == 10)
+        #expect(timersDuring == 1)
+        #expect(timersAfter == 0)
+    }
+
+    /// A wait times out when the armed deadline passes, and the same handle can
+    /// be cleared and re-armed for a subsequent wait.
+    @Test func timesOutAndRearms() throws {
+        let rt = Runtime(workers: 2)
+        defer { rt.shutdown() }
+        let (first, second, timersAfter) = try rt.block { () async throws(IOError) -> (String, Int, Int) in
+            let pair = try await connectedPair()
+            let client = pair.client, server = pair.server
+            var buffer = IOBuffer(capacity: 8)
+            let (first, second) = try await Runtime.withResettableIOTimeout { timeout throws(IOError) -> (String, Int) in
+                let first: String
+                do throws(IOError) {
+                    timeout.set(for: .milliseconds(20))
+                    defer { timeout.clear() }
+                    let n = try await client.read(into: &buffer)
+                    first = "read \(n)"
+                } catch {
+                    first = error == .timedOut ? "timedOut" : "\(error)"
+                }
+                try await server.write(byte(42))
+                timeout.set(for: .seconds(5))
+                let second = try await client.read(into: &buffer)
+                timeout.clear()
+                return (first, second)
+            }
+            return (first, second, rt.scheduler.timers.count)
+        }
+        #expect(first == "timedOut")
+        #expect(second == 1)
+        #expect(timersAfter == 0)
+    }
+
+    /// Extending the deadline past the initially armed wheel tick lazily
+    /// re-arms the timer instead of interrupting the wait early.
+    @Test func lazyRearmExtendsPastOriginalTick() throws {
+        let rt = Runtime(workers: 2)
+        defer { rt.shutdown() }
+        let (got, timersAfter) = try rt.block { () async throws(IOError) -> (Int, Int) in
+            let pair = try await connectedPair()
+            let client = pair.client, server = pair.server
+            let writer = rt.spawn(with: server) { server in
+                try? await Runtime.sleep(for: .milliseconds(55))
+                try? await server.write(byte(9))
+            }
+            var buffer = IOBuffer(capacity: 8)
+            let got = try await Runtime.withResettableIOTimeout { timeout throws(IOError) -> Int in
+                timeout.set(for: .milliseconds(25))
+                try? await Runtime.sleep(for: .milliseconds(10))
+                // Extend well past the initial 25ms tick; when that tick fires
+                // it should lazily re-arm to ~150ms rather than firing early.
+                timeout.set(for: .milliseconds(150))
+                defer { timeout.clear() }
+                return try await client.read(into: &buffer)
+            }
+            _ = await writer.value
+            return (got, rt.scheduler.timers.count)
+        }
+        #expect(got == 1)
+        #expect(timersAfter == 0)
+    }
+
+    /// Clearing the handle disarms the deadline so subsequent waits do not
+    /// time out even after the previously armed tick passes.
+    @Test func clearDisarmsTimeout() throws {
+        let rt = Runtime(workers: 2)
+        defer { rt.shutdown() }
+        let (got, timersAfter) = try rt.block { () async throws(IOError) -> (Int, Int) in
+            let pair = try await connectedPair()
+            let client = pair.client, server = pair.server
+            var buffer = IOBuffer(capacity: 8)
+            let got = try await Runtime.withResettableIOTimeout { timeout throws(IOError) -> Int in
+                timeout.set(for: .milliseconds(20))
+                timeout.clear()
+                try? await Runtime.sleep(for: .milliseconds(45))
+                try await server.write(byte(3))
+                return try await client.read(into: &buffer)
+            }
+            return (got, rt.scheduler.timers.count)
+        }
+        #expect(got == 1)
+        #expect(timersAfter == 0)
+    }
+}

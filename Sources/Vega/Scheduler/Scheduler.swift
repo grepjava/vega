@@ -305,6 +305,29 @@ final class Scheduler: TaskExecutor, @unchecked Sendable {
         return 0
     }
 
+    /// Link a resettable deadline without synchronously invoking `timerFired`
+    /// when already due (avoiding lock re-entry). Returns the handle, or nil
+    /// if already due (in which case the caller owns firing it and `d`'s retain
+    /// is released here).
+    func addResettableTimer(_ d: Unmanaged<ResettableIODeadline>, deadline: UInt64, now: UInt64, shard: Int) -> TimerHandle? {
+        timedEnqueues.add(1, ordering: .relaxed)
+        let added: TimerWheel.Added = deadline <= now ? .due : timers.add(.resettableDeadline(d), deadline: deadline, now: now, shard: shard)
+        switch added {
+        case .due, .dropped:
+            d.release()
+            return nil
+        case .inserted(let earliest, let handle):
+            guard earliest, timers.isEarliest(shard) else { return handle }
+            let owner = timerOwner.load(ordering: .sequentiallyConsistent)
+            if owner >= 0 {
+                cv_unpark(parkers[owner])
+            } else {
+                notifyParked()
+            }
+            return handle
+        }
+    }
+
     /// `deadline` and `now` are runtime-clock times. Returns the linked
     /// timer, or nil if it fired at once (or was dropped).
     @discardableResult
@@ -389,6 +412,8 @@ final class Scheduler: TaskExecutor, @unchecked Sendable {
             cv_task_release(task)
         case .deadline(let d):
             d.takeRetainedValue().fire()
+        case .resettableDeadline(let d):
+            d.takeRetainedValue().timerFired(on: self, shard: worker?.index ?? 0)
         case .job(let job):
             #if VEGA_JOB_AUDIT
             JobAudit.enqueued(job, "timer")

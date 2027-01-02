@@ -12,6 +12,8 @@ enum TimerAction: @unchecked Sendable {
     case cancel(UnsafeRawPointer)
     /// A `Runtime.withIOTimeout` deadline: retained, consumed the same way.
     case deadline(Unmanaged<IODeadline>)
+    /// A `Runtime.withResettableIOTimeout` deadline: retained, consumed the same way.
+    case resettableDeadline(Unmanaged<ResettableIODeadline>)
 }
 
 /// One pending timer, linked into a wheel slot. Raw memory from the shard's

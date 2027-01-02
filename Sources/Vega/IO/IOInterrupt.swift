@@ -138,6 +138,15 @@ class IOInterruptSlot: @unchecked Sendable {
         while state.load(ordering: .acquiring) == Self.firing {}
     }
 
+    /// Reset a fired slot back to idle so a reusable deadline can arm a new
+    /// wait. Caller must ensure no wait is armed and no concurrent `fire()`
+    /// can run.
+    @inline(__always)
+    final func resetFired() {
+        while state.load(ordering: .acquiring) == Self.firing {}
+        state.store(Self.idle, ordering: .releasing)
+    }
+
     /// Interrupt the armed wait, if any, and stay fired.
     final func fire() {
         while true {
