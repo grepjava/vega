@@ -1,5 +1,21 @@
 # Releases
 
+## 1.2.0 — 2027-01-02
+
+Adds reusable per-connection I/O deadlines so keep-alive loops do not churn the
+timer wheel on every request. No breaking changes.
+
+- **`Runtime.withResettableIOTimeout(_:)` and `IOTimeoutHandle`.** A task can
+  hold one resettable I/O deadline across many waits and call `set(for:)` /
+  `clear()` on each wait. Extending a deadline while an earlier wheel entry is
+  still armed only updates the target timestamp; when that earlier tick fires,
+  the wheel lazily re-arms once instead of inserting and removing a timer entry
+  on every read.
+- **`IOInterruptSlot.resetFired()`** allows a resettable deadline to be cleared
+  and re-armed after a timeout fires.
+
+---
+
 ## 1.1.2 — 2026-12-26
 
 Two fixes for servers that lost connections as they stopped, or shared a
