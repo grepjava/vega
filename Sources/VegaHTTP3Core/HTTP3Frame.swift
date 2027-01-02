@@ -57,6 +57,8 @@ import VegaWire
     public static let h3Datagram: UInt64 = 0x33
     /// draft-ietf-webtrans-http3.
     public static let webTransportMaxSessions: UInt64 = 0xc671_706a
+    /// draft-ietf-webtrans-http3, earlier drafts, still required by some browsers.
+    public static let enableWebTransport: UInt64 = 0x2b60_3742
 
     /// Settings identifiers HTTP/2 used, which HTTP/3 reserves so that a
     /// blind translation is caught.
